@@ -285,7 +285,12 @@ func (r *dockerCommandContainer) Run(ctx context.Context, command *repb.Command,
 	eg := &errgroup.Group{}
 	eg.Go(func() error {
 		var stdout, stderr bytes.Buffer
-		_, err := stdcopy.StdCopy(&stdout, &stderr, hijackedResp.Reader)
+		stdoutWriter, stderrWriter := io.Writer(&stdout), io.Writer(&stderr)
+		if liveStdout, liveStderr, ok := container.LiveOutput(ctx); ok {
+			stdoutWriter = io.MultiWriter(&stdout, liveStdout)
+			stderrWriter = io.MultiWriter(&stderr, liveStderr)
+		}
+		_, err := stdcopy.StdCopy(stdoutWriter, stderrWriter, hijackedResp.Reader)
 		result.Stdout = stdout.Bytes()
 		result.Stderr = stderr.Bytes()
 		mu.Lock()

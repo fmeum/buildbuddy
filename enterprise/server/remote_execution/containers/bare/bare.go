@@ -72,7 +72,8 @@ func (c *bareCommandContainer) Run(ctx context.Context, command *repb.Command, w
 	if err := c.Create(ctx, workDir); err != nil {
 		return commandutil.ErrorResult(err)
 	}
-	return c.exec(ctx, command, workDir, nil /*=stdio*/)
+	stdio, finishLiveOutput := container.TeeLiveOutput(ctx, &interfaces.Stdio{})
+	return finishLiveOutput(c.exec(ctx, command, workDir, stdio))
 }
 
 func (c *bareCommandContainer) Create(ctx context.Context, workDir string) error {

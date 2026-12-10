@@ -4,7 +4,10 @@ package(default_visibility = ["//enterprise:__subpackages__"])
 
 go_library(
     name = "container",
-    srcs = ["container.go"],
+    srcs = [
+        "container.go",
+        "live_output.go",
+    ],
     importpath = "github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/container",
     deps = [
         "//enterprise/server/remote_execution/block_io",
@@ -40,7 +43,10 @@ go_library(
 go_test(
     name = "container_test",
     size = "small",
-    srcs = ["container_test.go"],
+    srcs = [
+        "container_test.go",
+        "live_output_test.go",
+    ],
     deps = [
         ":container",
         "//enterprise/server/util/oci",

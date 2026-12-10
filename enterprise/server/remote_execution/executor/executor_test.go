@@ -157,7 +157,7 @@ func getExecutor(t *testing.T, runOverride rbetest.RunInterceptor) (*executor.Ex
 			}
 		},
 	})
-	exec, err := executor.NewExecutor(env, "executor-id", "host-id", "hostname", runnerPool)
+	exec, err := executor.NewExecutor(env, "executor-id", "host-id", "hostname", runnerPool, nil /*=liveOutputClient*/)
 	require.NoError(t, err)
 
 	conn, err := testenv.LocalGRPCConn(context.Background(), lis)
@@ -489,7 +489,7 @@ func TestExecuteTaskAndStreamResults_PostCompletionStats(t *testing.T) {
 				RunInterceptor:      rbetest.RunNoop(),
 				PostCompletionStats: tc.postCompletionStats,
 			})
-			exec, err := executor.NewExecutor(env, "executor-id", "host-id", "hostname", runnerPool)
+			exec, err := executor.NewExecutor(env, "executor-id", "host-id", "hostname", runnerPool, nil /*=liveOutputClient*/)
 			require.NoError(t, err)
 
 			conn, err := testenv.LocalGRPCConn(context.Background(), lis)

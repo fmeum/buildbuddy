@@ -35,6 +35,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/execution_server"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/executor"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/filecache"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/live_output"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/runner"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remoteauth"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/scheduling/priority_task_scheduler"
@@ -492,9 +493,16 @@ func (s *BuildBuddyServer) start() {
 		iprpb.RegisterIPRulesServiceServer(grpcServer, iprs)
 	}
 
-	byteStreamServer, err := byte_stream_server.NewByteStreamServer(s.env)
+	var byteStreamServer bspb.ByteStreamServer
+	byteStreamServer, err = byte_stream_server.NewByteStreamServer(s.env)
 	if err != nil {
 		assert.FailNowf(s.t, "could not setup ByteStreamServer", err.Error())
+	}
+	if live_output.Enabled() {
+		byteStreamServer, err = live_output.NewByteStreamServer(s.env, byteStreamServer, s.executionServer.(*execution_server.ExecutionServer).AwaitCompletion)
+		if err != nil {
+			assert.FailNowf(s.t, "could not setup live output", err.Error())
+		}
 	}
 	bspb.RegisterByteStreamServer(grpcServer, byteStreamServer)
 
@@ -925,7 +933,7 @@ func (r *Env) addExecutor(t testing.TB, options *ExecutorOptions) *Executor {
 		RunInterceptor: options.RunInterceptor,
 	})
 
-	exec, err := executor.NewExecutor(env, executorID, executorHostID, "fake-host-name", runnerPool)
+	exec, err := executor.NewExecutor(env, executorID, executorHostID, "fake-host-name", runnerPool, bspb.NewByteStreamClient(r.appProxyConn))
 	if err != nil {
 		assert.FailNowf(r.t, fmt.Sprintf("could not create executor %q", options.Name), err.Error())
 	}

@@ -24,6 +24,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/experiments"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/gcplink"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/action_merger"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/live_output"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/oom"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/operation"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/tasksize"
@@ -204,6 +205,9 @@ func Register(env *real_environment.RealEnv) error {
 		return status.FailedPreconditionErrorf("Error initializing ExecutionServer: %s", err)
 	}
 	env.SetRemoteExecutionService(executionServer)
+	if err := live_output.Register(env, executionServer.AwaitCompletion); err != nil {
+		return status.FailedPreconditionErrorf("Error initializing live output: %s", err)
+	}
 	return nil
 }
 
@@ -1248,6 +1252,9 @@ func (s *ExecutionServer) waitExecution(ctx context.Context, req *repb.WaitExecu
 	if err != nil {
 		return err
 	}
+	if live_output.Enabled() {
+		stream = &liveOutputAdvertisingStream{streamLike: stream, executionID: req.GetName()}
+	}
 
 	actionResource, err := digest.ParseUploadResourceName(req.GetName())
 	if err != nil {
@@ -1333,6 +1340,53 @@ func (s *ExecutionServer) waitExecution(ctx context.Context, req *repb.WaitExecu
 			return err
 		}
 	}
+}
+
+// liveOutputAdvertisingStream adds the names of the live output streams of an
+// execution to the metadata of the operations sent for it.
+type liveOutputAdvertisingStream struct {
+	streamLike
+	executionID string
+}
+
+func (s *liveOutputAdvertisingStream) Send(op *longrunningpb.Operation) error {
+	if op.GetMetadata() != nil {
+		md := &repb.ExecuteOperationMetadata{}
+		if err := op.GetMetadata().UnmarshalTo(md); err == nil {
+			live_output.AddStreamNames(md, s.executionID)
+			if err := op.GetMetadata().MarshalFrom(md); err != nil {
+				return status.InternalErrorf("marshal operation metadata: %s", err)
+			}
+		}
+	}
+	return s.streamLike.Send(op)
+}
+
+// AwaitCompletion waits for the execution with the given ID to complete and
+// returns its response, which is nil if it completed without one.
+func (s *ExecutionServer) AwaitCompletion(ctx context.Context, executionID string) (*repb.ExecuteResponse, error) {
+	subscriber := s.streamPubSub.SubscribeHead(ctx, s.pubSubChannelForExecutionID(executionID))
+	defer subscriber.Close()
+	for msg := range subscriber.Chan() {
+		if msg.Err != nil {
+			return nil, status.UnavailableErrorf("receive update of execution %q: %s", executionID, msg.Err)
+		}
+		op, err := operation.Decode(msg.Data)
+		if err != nil {
+			log.CtxWarningf(ctx, "Could not decode operation update for %q: %s", executionID, err)
+			continue
+		}
+		rsp := operation.ExtractExecuteResponse(op)
+		// Like waitExecution, treat errors as completion even if the stage
+		// isn't COMPLETED.
+		if operation.ExtractStage(op) == repb.ExecutionStage_COMPLETED || rsp.GetStatus().GetCode() != 0 {
+			return rsp, nil
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, status.FromContextError(ctx)
+	}
+	return nil, status.UnavailableErrorf("updates of execution %q ended before it completed", executionID)
 }
 
 func (s *ExecutionServer) MarkExecutionFailed(ctx context.Context, taskID string, reason error) error {

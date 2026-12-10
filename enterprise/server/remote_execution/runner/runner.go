@@ -524,7 +524,8 @@ func (r *taskRunner) Run(ctx context.Context, ioStats *repb.IOStats) (res *inter
 		return r.sendPersistentWorkRequest(ctx, command)
 	}
 
-	execResult := r.Container.Exec(ctx, command, &interfaces.Stdio{})
+	stdio, finishLiveOutput := container.TeeLiveOutput(ctx, &interfaces.Stdio{})
+	execResult := finishLiveOutput(r.Container.Exec(ctx, command, stdio))
 
 	if r.hasMaxResourceUtilization(ctx, execResult.UsageStats) {
 		r.doNotReuse = true

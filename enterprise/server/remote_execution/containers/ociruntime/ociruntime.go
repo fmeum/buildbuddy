@@ -739,11 +739,12 @@ func (c *ociContainer) Run(ctx context.Context, cmd *repb.Command, workDir strin
 		return commandutil.ErrorResult(status.UnavailableErrorf("create OCI bundle: %s", err))
 	}
 
+	stdio, finishLiveOutput := container.TeeLiveOutput(ctx, &interfaces.Stdio{})
 	return c.doWithStatsTracking(ctx, func(ctx context.Context) *interfaces.CommandResult {
 		// Use --keep to prevent the cgroup from being deleted when the
 		// container exits, since we still want to be able to look at stats,
 		// events, etc. after completion.
-		return c.invokeRuntime(ctx, nil /*=cmd*/, &interfaces.Stdio{}, 0 /*=waitDelay*/, "run", "--keep", "--bundle="+c.bundlePath(), c.cid)
+		return finishLiveOutput(c.invokeRuntime(ctx, nil /*=cmd*/, stdio, 0 /*=waitDelay*/, "run", "--keep", "--bundle="+c.bundlePath(), c.cid))
 	})
 }
 

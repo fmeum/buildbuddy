@@ -27,6 +27,7 @@ go_library(
         "//enterprise/server/ip_rules_enforcer",
         "//enterprise/server/ip_rules_service",
         "//enterprise/server/remote_execution/execution_server",
+        "//enterprise/server/remote_execution/live_output",
         "//enterprise/server/remote_execution/executor",
         "//enterprise/server/remote_execution/filecache",
         "//enterprise/server/remote_execution/runner",

@@ -2128,7 +2128,8 @@ func (c *FirecrackerContainer) Run(ctx context.Context, command *repb.Command, a
 		}
 	}()
 
-	cmdResult := c.Exec(ctx, command, &interfaces.Stdio{})
+	stdio, finishLiveOutput := container.TeeLiveOutput(ctx, &interfaces.Stdio{})
+	cmdResult := finishLiveOutput(c.Exec(ctx, command, stdio))
 	return cmdResult
 }
 

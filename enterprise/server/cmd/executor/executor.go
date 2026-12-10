@@ -225,7 +225,9 @@ func warmupImagesForRegistration() []*scpb.WarmupImage {
 	return warmupImages
 }
 
-func GetConfiguredEnvironmentOrDie(cacheRoot string, healthChecker *healthcheck.HealthChecker) *real_environment.RealEnv {
+// GetConfiguredEnvironmentOrDie returns the executor's environment and a
+// ByteStream client connected to the app.
+func GetConfiguredEnvironmentOrDie(cacheRoot string, healthChecker *healthcheck.HealthChecker) (*real_environment.RealEnv, bspb.ByteStreamClient) {
 	realEnv := real_environment.NewRealEnv(healthChecker)
 
 	mmapLRUEnabled := *executorplatform.EnableFirecracker && snaputil.IsChunkedSnapshotSharingEnabled()
@@ -312,7 +314,9 @@ func GetConfiguredEnvironmentOrDie(cacheRoot string, healthChecker *healthcheck.
 	realEnv.SetRemoteExecutionClient(repb.NewExecutionClient(conn))
 	realEnv.SetCommandRunner(&commandutil.CommandRunner{})
 
-	return realEnv
+	// The ByteStream client in realEnv may be connected to a separate cache,
+	// but live output must be sent to the app.
+	return realEnv, bspb.NewByteStreamClient(conn)
 }
 
 func main() {
@@ -383,7 +387,7 @@ func main() {
 
 	cacheRoot := filepath.Join(*localCacheDirectory, getExecutorHostID())
 	healthChecker := healthcheck.NewHealthChecker(*serverType)
-	env := GetConfiguredEnvironmentOrDie(cacheRoot, healthChecker)
+	env, appByteStreamClient := GetConfiguredEnvironmentOrDie(cacheRoot, healthChecker)
 
 	dshc := disk.NewUsageMonitor(cacheRoot, *maximumDiskFullness)
 	healthChecker.AddHealthCheck("executor_disk_usage", dshc)
@@ -429,7 +433,7 @@ func main() {
 	}
 
 	executorHostName := getExecutorHostName()
-	executor, err := remote_executor.NewExecutor(env, executorID, getExecutorHostID(), executorHostName, runnerPool)
+	executor, err := remote_executor.NewExecutor(env, executorID, getExecutorHostID(), executorHostName, runnerPool, appByteStreamClient)
 	if err != nil {
 		log.Fatalf("Error initializing ExecutionServer: %s", err)
 	}

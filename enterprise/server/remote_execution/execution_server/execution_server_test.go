@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/longrunning/autogen/longrunningpb"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/backends/redis_execution_collector"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/experiments"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/execution_server"
@@ -2155,6 +2156,79 @@ func TestPublishOperation_OOMKilledTask_IncreasesMemoryEstimate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLiveOutput(t *testing.T) {
+	flags.Set(t, "remote_execution.enable_live_output", true)
+	env, conn, _ := setupEnv(t)
+	client := repb.NewExecutionClient(conn)
+	ctx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(context.Background(), "US1")
+	require.NoError(t, err)
+	ctx, err = bazel_request.WithRequestMetadata(ctx, &repb.RequestMetadata{ActionMnemonic: "TestRunner"})
+	require.NoError(t, err)
+
+	arn := uploadActionWithCommand(ctx, t, env, "test-instance", repb.DigestFunction_SHA256, &repb.Action{}, &repb.Command{Arguments: []string{"test"}})
+	executionClient, err := client.Execute(ctx, &repb.ExecuteRequest{
+		InstanceName:   arn.GetInstanceName(),
+		ActionDigest:   arn.GetDigest(),
+		DigestFunction: arn.GetDigestFunction(),
+	})
+	require.NoError(t, err)
+	op, err := executionClient.Recv()
+	require.NoError(t, err)
+	executionID := op.GetName()
+	requireStreamNames := func(op *longrunningpb.Operation) {
+		md := &repb.ExecuteOperationMetadata{}
+		require.NoError(t, op.GetMetadata().UnmarshalTo(md))
+		assert.Equal(t, executionID+"/streams/stdout", md.GetStdoutStreamName())
+		assert.Equal(t, executionID+"/streams/stderr", md.GetStderrStreamName())
+	}
+	requireStreamNames(op)
+
+	s := env.GetRemoteExecutionService().(*execution_server.ExecutionServer)
+	completed := make(chan *repb.ExecuteResponse, 1)
+	go func() {
+		rsp, err := s.AwaitCompletion(ctx, executionID)
+		assert.NoError(t, err)
+		completed <- rsp
+	}()
+
+	// Simulate the executor completing the execution.
+	stdoutDigest := &repb.Digest{Hash: strings.Repeat("a", 64), SizeBytes: 5}
+	executorCtx := metadata.AppendToOutgoingContext(ctx, usageutil.ClientHeaderName, "executor")
+	stream, err := client.PublishOperation(executorCtx)
+	require.NoError(t, err)
+	op, err = operation.Assemble(
+		executionID,
+		operation.Metadata(repb.ExecutionStage_COMPLETED, arn.GetDigest()),
+		operation.ExecuteResponseWithResult(&repb.ActionResult{StdoutDigest: stdoutDigest}, nil),
+	)
+	require.NoError(t, err)
+	require.NoError(t, stream.Send(op))
+	_, err = stream.CloseAndRecv()
+	require.NoError(t, err)
+
+	select {
+	case rsp := <-completed:
+		assert.Equal(t, stdoutDigest.GetHash(), rsp.GetResult().GetStdoutDigest().GetHash())
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "timed out waiting for completion")
+	}
+
+	// Operations forwarded from the executor also list the streams.
+	for {
+		op, err = executionClient.Recv()
+		require.NoError(t, err)
+		requireStreamNames(op)
+		if operation.ExtractStage(op) == repb.ExecutionStage_COMPLETED {
+			break
+		}
+	}
+
+	// Waiting for an execution that already completed returns immediately.
+	rsp, err := s.AwaitCompletion(ctx, executionID)
+	require.NoError(t, err)
+	assert.Equal(t, stdoutDigest.GetHash(), rsp.GetResult().GetStdoutDigest().GetHash())
 }
 
 func TestMarkFailed(t *testing.T) {

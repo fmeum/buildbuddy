@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"math/rand"
 	"net"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/experiments"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/commandutil"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/live_output"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/oom"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/scheduling/scheduler_server"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/tasksize"
@@ -39,11 +41,13 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testfs"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testmetrics"
 	"github.com/buildbuddy-io/buildbuddy/server/util/bazel"
+	"github.com/buildbuddy-io/buildbuddy/server/util/bazel_request"
 	"github.com/buildbuddy-io/buildbuddy/server/util/cdc"
 	"github.com/buildbuddy-io/buildbuddy/server/util/flagutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_client"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/platform"
+	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rexec"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
@@ -64,6 +68,7 @@ import (
 	espb "github.com/buildbuddy-io/buildbuddy/proto/execution_stats"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	scpb "github.com/buildbuddy-io/buildbuddy/proto/scheduler"
+	bspb "google.golang.org/genproto/googleapis/bytestream"
 )
 
 const (
@@ -2864,4 +2869,105 @@ func getExecutionAuxiliaryMetadata(t testing.TB, execRes *repb.ExecuteResponse) 
 	require.NoError(t, err)
 	require.True(t, ok)
 	return auxMeta
+}
+
+func TestLiveTestOutput(t *testing.T) {
+	flags.Set(t, "remote_execution.enable_live_output", true)
+	flags.Set(t, "executor.enable_live_test_output", true)
+	rbe := rbetest.NewRBETestEnv(t)
+	rbe.AddBuildBuddyServer()
+	rbe.AddExecutor(t)
+
+	// The command prints one line, then waits for the test to have seen
+	// that line before it prints more output and exits.
+	continueFile := filepath.Join(testfs.MakeTempDir(t), "continue")
+	cmd := &repb.Command{
+		Arguments: []string{"sh", "-c", fmt.Sprintf(
+			`echo first; echo first-err >&2; while [ ! -e %s ]; do sleep 0.05; done; echo second; echo second-err >&2`,
+			continueFile)},
+		Platform: &repb.Platform{
+			Properties: []*repb.Platform_Property{
+				{Name: "container-image", Value: "none"},
+				{Name: "OSFamily", Value: runtime.GOOS},
+				{Name: "Arch", Value: runtime.GOARCH},
+			},
+		},
+	}
+	rmd, err := proto.Marshal(&repb.RequestMetadata{ActionMnemonic: "TestRunner"})
+	require.NoError(t, err)
+	execution := rbe.Execute(cmd, &rbetest.ExecuteOpts{
+		RemoteHeaders: map[string]string{bazel_request.RequestMetadataKey: string(rmd)},
+	})
+	executionID := execution.WaitAccepted()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Minute)
+	defer cancel()
+	bsClient := rbe.GetByteStreamClient()
+	stdoutStream, err := bsClient.Read(ctx, &bspb.ReadRequest{ResourceName: live_output.ResourceName(executionID, live_output.Stdout)})
+	require.NoError(t, err)
+	stderrStream, err := bsClient.Read(ctx, &bspb.ReadRequest{ResourceName: live_output.ResourceName(executionID, live_output.Stderr)})
+	require.NoError(t, err)
+
+	// The first lines must arrive while the command is still running.
+	require.Equal(t, "first\n", readLiveOutput(t, stdoutStream, len("first\n")))
+	require.Equal(t, "first-err\n", readLiveOutput(t, stderrStream, len("first-err\n")))
+	err = os.WriteFile(continueFile, nil, 0644)
+	require.NoError(t, err)
+
+	require.Equal(t, "second\n", readLiveOutput(t, stdoutStream, -1))
+	require.Equal(t, "second-err\n", readLiveOutput(t, stderrStream, -1))
+
+	res := execution.Wait()
+	require.Equal(t, 0, res.ExitCode)
+	require.Equal(t, "first\nsecond\n", res.Stdout)
+	require.Equal(t, "first-err\nsecond-err\n", res.Stderr)
+
+	// The stream names are advertised to clients.
+	ops := execution.GetOperations()
+	require.NotEmpty(t, ops)
+	md := &repb.ExecuteOperationMetadata{}
+	err = ops[len(ops)-1].GetMetadata().UnmarshalTo(md)
+	require.NoError(t, err)
+	require.Equal(t, live_output.ResourceName(executionID, live_output.Stdout), md.GetStdoutStreamName())
+	require.Equal(t, live_output.ResourceName(executionID, live_output.Stderr), md.GetStderrStreamName())
+
+	// Reading after the execution has completed returns all of the output.
+	stdoutStream, err = bsClient.Read(ctx, &bspb.ReadRequest{ResourceName: live_output.ResourceName(executionID, live_output.Stdout)})
+	require.NoError(t, err)
+	require.Equal(t, "first\nsecond\n", readLiveOutput(t, stdoutStream, -1))
+}
+
+func TestLiveOutputOfNonTestActionIsServedOnCompletion(t *testing.T) {
+	flags.Set(t, "remote_execution.enable_live_output", true)
+	flags.Set(t, "executor.enable_live_test_output", true)
+	rbe := rbetest.NewRBETestEnv(t)
+	rbe.AddBuildBuddyServer()
+	rbe.AddExecutor(t)
+
+	execution := rbe.ExecuteCustomCommand("sh", "-c", "echo hello")
+	executionID := execution.WaitAccepted()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Minute)
+	defer cancel()
+	stream, err := rbe.GetByteStreamClient().Read(ctx, &bspb.ReadRequest{ResourceName: live_output.ResourceName(executionID, live_output.Stdout)})
+	require.NoError(t, err)
+	require.Equal(t, "hello\n", readLiveOutput(t, stream, -1))
+	require.Equal(t, "hello\n", execution.Wait().Stdout)
+}
+
+// readLiveOutput reads n bytes from the stream, or all of it if n is negative.
+func readLiveOutput(t *testing.T, stream bspb.ByteStream_ReadClient, n int) string {
+	var buf bytes.Buffer
+	for n < 0 || buf.Len() < n {
+		rsp, err := stream.Recv()
+		if n < 0 && err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		buf.Write(rsp.GetData())
+	}
+	if n >= 0 {
+		require.Equal(t, n, buf.Len(), "read more output than expected: %q", buf.String())
+	}
+	return buf.String()
 }

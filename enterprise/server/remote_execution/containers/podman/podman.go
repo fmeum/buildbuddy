@@ -387,8 +387,9 @@ func (c *podmanCommandContainer) Run(ctx context.Context, command *repb.Command,
 	}
 	podmanRunArgs = append(podmanRunArgs, c.image)
 	podmanRunArgs = append(podmanRunArgs, command.Arguments...)
+	stdio, finishLiveOutput := container.TeeLiveOutput(ctx, &interfaces.Stdio{})
 	result = c.doWithStatsTracking(ctx, func(ctx context.Context) *interfaces.CommandResult {
-		return c.runPodman(ctx, "run", &interfaces.Stdio{}, podmanRunArgs...)
+		return finishLiveOutput(c.runPodman(ctx, "run", stdio, podmanRunArgs...))
 	})
 
 	if result.ExitCode == podmanCommandNotRunnableExitCode {

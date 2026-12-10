@@ -9,11 +9,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/auth"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/commandutil"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/container"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/executor_auth"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/live_output"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/oom"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/operation"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
@@ -46,6 +49,7 @@ import (
 	espb "github.com/buildbuddy-io/buildbuddy/proto/execution_stats"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	scpb "github.com/buildbuddy-io/buildbuddy/proto/scheduler"
+	bspb "google.golang.org/genproto/googleapis/bytestream"
 )
 
 var (
@@ -61,6 +65,7 @@ var (
 	slowTaskThreshold                = flag.Duration("executor.slow_task_threshold", 1*time.Hour, "Warn about tasks that take longer than this threshold.")
 	defaultTerminationGrace          = flag.Duration("executor.default_termination_grace_period", 0, "Default termination grace period for all actions. (Termination grace period is the time to wait between an action timing out and forcefully shutting it down.)")
 	maxTerminationGracePeriod        = flag.Duration("executor.max_termination_grace_period", 1*time.Minute, "Max termination grace period that actions can request. An error will be returned if a task requests a grace period greater than this value. (Termination grace period is the time to wait between an action timing out and forcefully shutting it down.)")
+	enableLiveTestOutput             = flag.Bool("executor.enable_live_test_output", false, "If true, stream the stdout and stderr of test actions to the app while they run, so that clients can follow them (e.g. with Bazel's --test_output=streamed). Only has an effect if the app has --remote_execution.enable_live_output set.")
 	checkActionResultBeforeExecution = flag.Bool("executor.check_action_result_before_execution", true, "If true, the executor will call GetActionResult to verify an action does not already exist before running it.")
 )
 
@@ -69,6 +74,10 @@ const (
 	// The deadline of the original request may be extended by up to this amount
 	// in order to give enough time to upload action outputs.
 	uploadDeadlineExtension = time.Minute * 1
+
+	// The mnemonic of Bazel's test actions, whose output is streamed while
+	// they run if live test output is enabled.
+	testActionMnemonic = "TestRunner"
 )
 
 type Executor struct {
@@ -77,19 +86,50 @@ type Executor struct {
 	id         string
 	hostID     string
 	hostname   string
+	// A ByteStream client connected to the app, used to stream the output
+	// of actions while they run. May be nil.
+	liveOutputClient bspb.ByteStreamClient
 }
 
-func NewExecutor(env environment.Env, id, hostID, hostname string, runnerPool interfaces.RunnerPool) (*Executor, error) {
+// NewExecutor returns a new executor. If liveOutputClient is non-nil, it must
+// be connected to the app and is used to stream the output of test actions
+// while they run, if enabled.
+func NewExecutor(env environment.Env, id, hostID, hostname string, runnerPool interfaces.RunnerPool, liveOutputClient bspb.ByteStreamClient) (*Executor, error) {
 	if err := disk.EnsureDirectoryExists(runnerPool.GetBuildRoot()); err != nil {
 		return nil, err
 	}
 	return &Executor{
-		env:        env,
-		id:         id,
-		hostID:     hostID,
-		hostname:   hostname,
-		runnerPool: runnerPool,
+		env:              env,
+		id:               id,
+		hostID:           hostID,
+		hostname:         hostname,
+		runnerPool:       runnerPool,
+		liveOutputClient: liveOutputClient,
 	}, nil
+}
+
+// startLiveOutput streams the stdout and stderr of the task to the app while
+// it runs, if enabled and the task runs a test. The command must be run with
+// the returned context, and the returned function must be called once the
+// command finished.
+func (s *Executor) startLiveOutput(ctx context.Context, task *repb.ExecutionTask) (context.Context, func()) {
+	if !*enableLiveTestOutput || s.liveOutputClient == nil || task.GetRequestMetadata().GetActionMnemonic() != testActionMnemonic {
+		return ctx, func() {}
+	}
+	stdout := live_output.NewWriter(ctx, s.liveOutputClient, live_output.ResourceName(task.GetExecutionId(), live_output.Stdout))
+	stderr := live_output.NewWriter(ctx, s.liveOutputClient, live_output.ResourceName(task.GetExecutionId(), live_output.Stderr))
+	closeOnce := sync.OnceFunc(func() {
+		// Close both writers concurrently to bound the time spent sending the
+		// remaining output.
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			stderr.Close()
+		}()
+		stdout.Close()
+		<-done
+	})
+	return container.WithLiveOutput(ctx, stdout, stderr), closeOnce
 }
 
 func (s *Executor) ID() string {
@@ -438,9 +478,11 @@ func (s *Executor) ExecuteTaskAndStreamResults(ctx context.Context, st *repb.Sch
 	log.CtxDebugf(ctx, "Executing task.")
 	stage.Set("execution")
 	_ = stream.SetState(repb.ExecutionProgress_EXECUTING_COMMAND)
+	runCtx, closeLiveOutput := s.startLiveOutput(ctx, task)
+	defer closeLiveOutput()
 	cmdResultChan := make(chan *interfaces.CommandResult, 1)
 	go func() {
-		cmdResultChan <- r.Run(ctx, md.IoStats)
+		cmdResultChan <- r.Run(runCtx, md.IoStats)
 	}()
 
 	// Run a timer that periodically sends update messages back
@@ -457,6 +499,11 @@ func (s *Executor) ExecuteTaskAndStreamResults(ctx context.Context, st *repb.Sch
 			}
 		}
 	}
+
+	// Finish streaming the output before publishing the completed execution,
+	// so that readers who see the execution complete also find all of the
+	// streamed output.
+	closeLiveOutput()
 
 	// Include VFS stats, if VFS is enabled.
 	if vs := cmdResult.VfsStats; vs != nil {

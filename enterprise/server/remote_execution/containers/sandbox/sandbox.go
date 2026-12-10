@@ -323,7 +323,8 @@ func (c *sandbox) IsolationType() string {
 }
 
 func (c *sandbox) Run(ctx context.Context, command *repb.Command, workDir string, _ oci.Credentials) *interfaces.CommandResult {
-	return c.runCmdInSandbox(ctx, command, workDir, &interfaces.Stdio{})
+	stdio, finishLiveOutput := container.TeeLiveOutput(ctx, &interfaces.Stdio{})
+	return finishLiveOutput(c.runCmdInSandbox(ctx, command, workDir, stdio))
 }
 
 func (c *sandbox) Create(ctx context.Context, workDir string) error {

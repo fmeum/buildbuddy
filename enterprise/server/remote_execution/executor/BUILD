@@ -9,7 +9,9 @@ go_library(
     deps = [
         "//enterprise/server/auth",
         "//enterprise/server/remote_execution/commandutil",
+        "//enterprise/server/remote_execution/container",
         "//enterprise/server/remote_execution/executor_auth",
+        "//enterprise/server/remote_execution/live_output",
         "//enterprise/server/remote_execution/oom",
         "//enterprise/server/remote_execution/operation",
         "//proto:execution_stats_go_proto",
@@ -37,6 +39,7 @@ go_library(
         "@com_github_docker_go_units//:go-units",
         "@com_github_prometheus_client_golang//prometheus",
         "@io_opentelemetry_go_otel//attribute",
+        "@org_golang_google_genproto_googleapis_bytestream//:bytestream",
         "@org_golang_google_grpc//metadata",
         "@org_golang_google_protobuf//types/known/anypb",
         "@org_golang_google_protobuf//types/known/durationpb",
